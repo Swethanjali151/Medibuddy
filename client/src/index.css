@@ -8,6 +8,12 @@
     scroll-behavior: smooth;
   }
 
+  h1,
+  h2,
+  h3 {
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
+  }
+
   code,
   pre,
   .font-mono {
@@ -17,4 +23,211 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Smooth page & card transitions */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeSlideUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes msgPop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-msg-in {
+  animation: msgPop 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Ambient floating background blobs */
+@keyframes floatOrbSlow {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(28px, -22px, 0) scale(1.06);
+  }
+  66% {
+    transform: translate3d(-20px, 18px, 0) scale(0.96);
+  }
+}
+
+.animate-orb-slow {
+  animation: floatOrbSlow 18s ease-in-out infinite;
+}
+
+.animate-orb-reverse {
+  animation: floatOrbSlow 22s ease-in-out infinite reverse;
+}
+
+/* Continuous SVG pipeline flow animation */
+@keyframes flowDash {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.animate-flow-line {
+  stroke-dasharray: 8 6;
+  animation: flowDash 1s linear infinite;
+}
+
+.animate-flow-line-fast {
+  stroke-dasharray: 10 6;
+  animation: flowDash 0.42s linear infinite;
+}
+
+/* Traveling packet pulse */
+@keyframes packetSlide {
+  0% {
+    transform: translateX(0%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+.animate-packet-stream {
+  animation: packetSlide 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* EKG Heartbeat stroke draw */
+@keyframes ekgPulse {
+  0% {
+    stroke-dashoffset: 120;
+    opacity: 0.4;
+  }
+  45% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -120;
+    opacity: 0.4;
+  }
+}
+
+.animate-ekg {
+  stroke-dasharray: 60 60;
+  animation: ekgPulse 2.6s linear infinite;
+}
+
+/* Specular light sweep on primary CTA buttons */
+.btn-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-shimmer::after {
+  content: '';
+  position: absolute;
+  top: -50%;
+  left: -75%;
+  width: 50%;
+  height: 200%;
+  background: linear-gradient(
+    115deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.34) 50%,
+    transparent 100%
+  );
+  transform: skewX(-20deg);
+  transition: left 0.65s ease;
+  pointer-events: none;
+}
+
+.btn-shimmer:hover::after {
+  left: 140%;
+}
+
+/* Elevated interactive glass card */
+.card-interactive {
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease;
+}
+
+.card-interactive:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px -8px rgba(2, 132, 199, 0.12), 0 4px 10px -4px rgba(15, 23, 42, 0.06);
+}
+
+/* Voice bar equalizer */
+@keyframes voicePulse {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.voice-bar {
+  transform-origin: bottom;
+  animation: voicePulse 0.85s ease-in-out infinite;
+}
+
+.voice-bar:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.voice-bar:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.voice-bar:nth-child(4) {
+  animation-delay: 0.45s;
+}
+.voice-bar:nth-child(5) {
+  animation-delay: 0.2s;
+}
+
+/* SVG chart stroke draw reveal */
+@keyframes drawLine {
+  from {
+    stroke-dashoffset: 800;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-chart-draw {
+  stroke-dasharray: 800;
+  animation: drawLine 1.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

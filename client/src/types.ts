@@ -77,6 +77,7 @@ export interface DashboardStats {
   duplicatesSuppressed: number;
   emailsFailed: number;
   rejectedCount: number;
+  doctorConsultationsCount?: number;
 }
 
 export interface SampleOutcomeItem {
@@ -107,8 +108,64 @@ export interface HealthResponse {
   emailMode: 'simulator' | 'smtp';
   testRecipientEmail: string;
   authConfigured: boolean;
+  ollamaModel?: string;
+  dbDriver?: 'mysql' | 'sqlite';
+  dbTarget?: string;
   allowedIssues: IssueType[];
   allowedServices: ServiceType[];
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  sizeMb: number | null;
+  family: string | null;
+  parameterSize: string | null;
+}
+
+export interface DoctorBotStatusResponse {
+  ok: boolean;
+  connected: boolean;
+  baseUrl: string;
+  defaultModel: string;
+  models: OllamaModelInfo[];
+  excludedEmbeddingModels?: string[];
+  error?: string;
+}
+
+export interface DoctorChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface DoctorSuggestedRoute {
+  issue: IssueType;
+  service: ServiceType;
+  route: 'FCR' | 'Non-FCR';
+}
+
+export interface DoctorChatResponse {
+  ok: boolean;
+  model: string;
+  reply: string;
+  spokenText: string;
+  urgency: 'ROUTINE' | 'EMERGENCY';
+  redFlags: string[];
+  suggestedRoute: DoctorSuggestedRoute;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface DoctorConsultationRecord {
+  id: number;
+  customer_number: string;
+  model_used: string;
+  patient_message: string;
+  doctor_reply: string;
+  urgency: 'ROUTINE' | 'EMERGENCY';
+  suggested_issue: string | null;
+  suggested_service: string | null;
+  latency_ms: number;
+  created_at: string;
 }
 
 export interface BatchResultItem {

@@ -22,7 +22,7 @@ export async function processWebhookRequest({ headers, body, config, db, emailSe
 
   if (!verifyWebhookSecret(providedSecret, config.webhookSecret)) {
     const reason = 'Unauthorized: missing or invalid x-webhook-secret header';
-    db.recordRejection(401, reason, body);
+    await db.recordRejection(401, reason, body);
     return {
       statusCode: 401,
       body: {
@@ -35,7 +35,7 @@ export async function processWebhookRequest({ headers, body, config, db, emailSe
   const validation = validateCallOutcome(body);
   if (!validation.ok) {
     const reason = validation.errors.join('; ');
-    db.recordRejection(400, reason, body);
+    await db.recordRejection(400, reason, body);
     return {
       statusCode: 400,
       body: {
@@ -49,7 +49,7 @@ export async function processWebhookRequest({ headers, body, config, db, emailSe
   const record = validation.data;
 
   if (record.route === 'FCR') {
-    const rowId = db.insertFcrRequest(record);
+    const rowId = await db.insertFcrRequest(record);
     return {
       statusCode: 200,
       body: {
@@ -69,10 +69,10 @@ export async function processWebhookRequest({ headers, body, config, db, emailSe
   }
 
   // Non-FCR path: acquire atomic lock per (customer_number, issue, service, day_ist) before sending email
-  const claimed = db.tryAcquireEmailLock(record.dedup_key);
+  const claimed = await db.tryAcquireEmailLock(record.dedup_key);
 
   if (!claimed) {
-    const rowId = db.insertDuplicateSuppressed(record);
+    const rowId = await db.insertDuplicateSuppressed(record);
     return {
       statusCode: 200,
       body: {
@@ -108,7 +108,7 @@ export async function processWebhookRequest({ headers, body, config, db, emailSe
   }
 
   if (emailResult.ok) {
-    const { rowId, emailId } = db.commitEmailSentAndLog(record, emailResult);
+    const { rowId, emailId } = await db.commitEmailSentAndLog(record, emailResult);
     return {
       statusCode: 200,
       body: {
@@ -130,7 +130,7 @@ export async function processWebhookRequest({ headers, body, config, db, emailSe
     };
   }
 
-  const { rowId, emailId } = db.recordEmailFailureAndLog(record, emailResult);
+  const { rowId, emailId } = await db.recordEmailFailureAndLog(record, emailResult);
   return {
     statusCode: 200,
     body: {

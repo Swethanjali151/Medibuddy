@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api } from '../api';
+import { AnimatedNumber } from './AnimatedNumber';
 import type {
   AppStateResponse,
   BatchResultItem,
@@ -25,6 +26,7 @@ interface VoiceRouterTabProps {
   health: HealthResponse | null;
   onStateUpdated: () => Promise<void>;
   onNavigateSheets: () => void;
+  onNotify?: (message: string, tone?: 'success' | 'info') => void;
 }
 
 const ISSUES: IssueType[] = [
@@ -42,12 +44,54 @@ const SERVICES: ServiceType[] = [
   'ONLINE_CONSULTATION',
 ];
 
+const PIPELINE_STEPS = [
+  {
+    step: '1. Auth Guard',
+    desc: 'Timing-safe x-webhook-secret check. Rejects 401 before writes.',
+    detail:
+      'Every incoming POST must match the server secret using SHA-256 timing-safe comparison. Invalid requests stop here and log to Rejected Audit with zero Sheet or Email writes.',
+    icon: Lock,
+  },
+  {
+    step: '2. Validate + IST',
+    desc: 'Checks enums & ISO-8601 offset; maps timestamp to Asia/Kolkata.',
+    detail:
+      'Verifies customer_number is non-empty text, checks the 5 allowed issues and 4 allowed services, validates real calendar dates, and converts UTC/any offset into India date (YYYY-MM-DD).',
+    icon: ShieldAlert,
+  },
+  {
+    step: '3. Route Decision',
+    desc: 'Reschedule/Status -> FCR. Centre/Facilities/Agent -> Non-FCR.',
+    detail:
+      'Resolved self-service calls (APPOINTMENT_STATUS, APPOINTMENT_RESCHEDULE) log directly into FCR_Requests including repeats. Escalations move into Non-FCR dedup.',
+    icon: Sparkles,
+  },
+  {
+    step: '4. Atomic Dedup',
+    desc: 'Database key lock prevents parallel double-sends.',
+    detail:
+      'Claims an atomic lock on (customer_number, issue, service, day_ist) before sending email. Near-simultaneous same-day repeats immediately log DUPLICATE_SUPPRESSED.',
+    icon: CheckCircle2,
+  },
+  {
+    step: '5. Ack + Log',
+    desc: 'Marks SENT only after provider confirms; else FAILED.',
+    detail:
+      'Waits for provider confirmation before setting Email Status = SENT and Email Sent At. On failure, releases the IN_FLIGHT lock and marks FAILED so retries never lose alerts.',
+    icon: Mail,
+  },
+];
+
 export function VoiceRouterTab({
   state,
   health,
   onStateUpdated,
   onNavigateSheets,
+  onNotify,
 }: VoiceRouterTabProps) {
+  const [activeStageIdx, setActiveStageIdx] = useState(3);
+  const [selectedSampleLabel, setSelectedSampleLabel] = useState<string | null>(null);
+
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchResult, setBatchResult] = useState<BatchRunResponse | null>(null);
   const [batchError, setBatchError] = useState<string | null>(null);
@@ -73,6 +117,9 @@ export function VoiceRouterTab({
       const res = await api.runSampleBatch(true);
       setBatchResult(res);
       await onStateUpdated();
+      onNotify?.(
+        `12 concurrent calls processed: ${res.summary.fcrCount} FCR, ${res.summary.nonFcrCount} Non-FCR, ${res.summary.emailsSent} emails sent`,
+      );
     } catch (err) {
       setBatchError(err instanceof Error ? err.message : 'Batch execution failed');
     } finally {
@@ -97,10 +144,16 @@ export function VoiceRouterTab({
       });
       setSingleOutput(res);
       await onStateUpdated();
+      onNotify?.(
+        res.statusCode >= 200 && res.statusCode < 300
+          ? 'Webhook call processed cleanly'
+          : `Request blocked (HTTP ${res.statusCode})`,
+        res.statusCode >= 400 ? 'info' : 'success',
+      );
     } catch (err) {
       setSingleOutput({
-        statusCode: 500,
-        data: { error: err instanceof Error ? err.message : 'Request failed' },
+        statusCode: 0,
+        data: { error: err instanceof Error ? err.message : 'Network error reaching server' },
       });
     } finally {
       setSingleRunning(false);
@@ -151,6 +204,30 @@ export function VoiceRouterTab({
       batchSummary.duplicatesSuppressed === expectedSummary.duplicatesSuppressed,
   );
 
+  const displayRows = batchResult
+    ? batchResult.results
+    : state.sampleOutcomes.map(
+        (s): BatchResultItem => ({
+          label: s.label,
+          note: s.note,
+          statusCode: 0,
+          durationMs: 0,
+          response: {
+            ok: true,
+            data: {
+              customer_number: s.payload.customer_number,
+              issue: s.payload.issue,
+              timestamp: s.payload.timestamp,
+              service: s.payload.service,
+              day_ist: s.payload.timestamp.slice(0, 10),
+            },
+          },
+        }),
+      );
+
+  const selectedSample = displayRows.find((r) => r.label === selectedSampleLabel) || null;
+  const totalCalls = Math.max(stats.totalProcessed, 1);
+
   return (
     <div className="space-y-6">
       {/* KPI Summary Strip */}
@@ -163,80 +240,135 @@ export function VoiceRouterTab({
         <KpiCard label="Rejected (4xx)" value={stats.rejectedCount} tone="rose" />
       </div>
 
-      {/* Pipeline Overview */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      {/* Live Proportional Routing Ratio Bar */}
+      {stats.totalProcessed > 0 && (
+        <section className="rounded-2xl border border-slate-200/90 bg-white px-5 py-3.5 shadow-sm">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-800">Live Outcome Mix</span>
+            <div className="flex flex-wrap gap-4 text-[11px] text-slate-600">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-teal-500" />
+                FCR ({Math.round((stats.fcrCount / totalCalls) * 100)}%)
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                Email Sent ({Math.round((stats.emailsSent / totalCalls) * 100)}%)
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                Suppressed ({Math.round((stats.duplicatesSuppressed / totalCalls) * 100)}%)
+              </span>
+            </div>
+          </div>
+          <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="bg-teal-500 transition-all duration-500"
+              style={{ width: `${(stats.fcrCount / totalCalls) * 100}%` }}
+            />
+            <div
+              className="bg-emerald-500 transition-all duration-500"
+              style={{ width: `${(stats.emailsSent / totalCalls) * 100}%` }}
+            />
+            <div
+              className="bg-amber-500 transition-all duration-500"
+              style={{ width: `${(stats.duplicatesSuppressed / totalCalls) * 100}%` }}
+            />
+            <div
+              className="bg-rose-500 transition-all duration-500"
+              style={{ width: `${(stats.emailsFailed / totalCalls) * 100}%` }}
+            />
+          </div>
+        </section>
+      )}
+
+      {/* Interactive 5-Step Pipeline Overview */}
+      <section className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">
-              Post-Call Routing Pipeline Architecture
+            <h2 className="text-sm font-bold text-slate-900">
+              Interactive Post-Call Routing Pipeline
             </h2>
             <p className="text-xs text-slate-500">
-              POST <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">/api/webhook/call-outcome</code> &bull;
+              Click any step to inspect how <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">/api/webhook/call-outcome</code> handles it &bull;
               Destination: <span className="font-medium text-slate-700">{health?.testRecipientEmail || 'configured test inbox'}</span>
             </p>
           </div>
           <button
             type="button"
             onClick={onNavigateSheets}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
           >
-            Inspect Sheets & Inbox
+            Inspect Sheets &amp; Inbox
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        <div className="grid gap-2.5 sm:grid-cols-5">
-          {[
-            {
-              step: '1. Auth Guard',
-              desc: 'Timing-safe x-webhook-secret check. Rejects 401 before writes.',
-              icon: Lock,
-            },
-            {
-              step: '2. Validate + IST',
-              desc: 'Checks enums & ISO-8601 offset; maps timestamp to Asia/Kolkata.',
-              icon: ShieldAlert,
-            },
-            {
-              step: '3. Route Decision',
-              desc: 'Reschedule/Status -> FCR. Centre/Facilities/Agent -> Non-FCR.',
-              icon: Sparkles,
-            },
-            {
-              step: '4. Atomic Dedup',
-              desc: 'SQLite BEGIN IMMEDIATE key lock prevents parallel double-sends.',
-              icon: CheckCircle2,
-            },
-            {
-              step: '5. Ack + Log',
-              desc: 'Marks SENT only after provider confirms; else DUPLICATE_SUPPRESSED or FAILED.',
-              icon: Mail,
-            },
-          ].map((node) => {
-            const Icon = node.icon;
-            return (
-              <div
-                key={node.step}
-                className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5"
-              >
-                <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold text-slate-800">
-                  <Icon className="h-4 w-4 text-sky-600" />
-                  {node.step}
+        <div className="relative">
+          {/* Animated live packet stream indicator */}
+          <div className="mb-3 hidden items-center justify-between px-4 sm:flex" aria-hidden="true">
+            {[0, 1, 2, 3].map((seg) => (
+              <div key={seg} className="flex flex-1 items-center">
+                <span className="h-2 w-2 rounded-full bg-sky-500 shadow-sm" />
+                <div className="relative mx-1 h-1 flex-1 overflow-hidden rounded-full bg-slate-100">
+                  <svg viewBox="0 0 120 4" className="h-full w-full" preserveAspectRatio="none">
+                    <line
+                      x1="0"
+                      y1="2"
+                      x2="120"
+                      y2="2"
+                      stroke={batchRunning || singleRunning ? '#0284C7' : '#38BDF8'}
+                      strokeWidth="3"
+                      className={batchRunning || singleRunning ? 'animate-flow-line-fast' : 'animate-flow-line'}
+                    />
+                  </svg>
+                  {(batchRunning || singleRunning) && (
+                    <span className="animate-packet-stream absolute inset-y-0 left-0 w-8 rounded-full bg-gradient-to-r from-transparent via-teal-400 to-sky-600" />
+                  )}
                 </div>
-                <p className="text-xs leading-relaxed text-slate-600">{node.desc}</p>
               </div>
-            );
-          })}
+            ))}
+            <span className="h-2 w-2 rounded-full bg-emerald-500 shadow-sm" />
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-5">
+            {PIPELINE_STEPS.map((node, idx) => {
+              const Icon = node.icon;
+              const active = activeStageIdx === idx;
+              return (
+                <button
+                  key={node.step}
+                  type="button"
+                  onClick={() => setActiveStageIdx(idx)}
+                  className={`card-interactive rounded-xl border p-3.5 text-left transition-all ${
+                    active
+                      ? 'border-sky-400 bg-sky-50/80 shadow-sm ring-1 ring-sky-200'
+                      : 'border-slate-200/80 bg-slate-50/70 hover:border-slate-300 hover:bg-white'
+                  }`}
+                >
+                  <div className="mb-1.5 flex items-center gap-2 text-xs font-bold text-slate-800">
+                    <Icon className={`h-4 w-4 ${active ? 'text-sky-600' : 'text-slate-500'}`} />
+                    {node.step}
+                  </div>
+                  <p className="text-xs leading-relaxed text-slate-600">{node.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="mt-3 rounded-xl border border-sky-100 bg-sky-50/50 px-4 py-2.5 text-xs text-sky-950">
+          <strong>{PIPELINE_STEPS[activeStageIdx].step}:</strong>{' '}
+          {PIPELINE_STEPS[activeStageIdx].detail}
         </div>
       </section>
 
       {/* Main Split Workspace */}
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Left: 12-Request Concurrent Test Runner */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-7">
+        <section className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm lg:col-span-7">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
+              <h2 className="text-base font-bold text-slate-900">
                 12-Response Concurrent Assignment Verification
               </h2>
               <p className="mt-0.5 text-xs text-slate-500">
@@ -248,7 +380,7 @@ export function VoiceRouterTab({
               type="button"
               onClick={handleRunBatch}
               disabled={batchRunning}
-              className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700 disabled:opacity-60"
+              className="btn-shimmer inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-sky-600 to-cyan-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:from-sky-700 hover:to-cyan-700 disabled:opacity-60"
             >
               <Play className="h-4 w-4" />
               {batchRunning ? 'Running Concurrent Burst...' : 'Run 12-Request Concurrent Test'}
@@ -289,7 +421,7 @@ export function VoiceRouterTab({
             </div>
           )}
 
-          <div className="mt-4 max-h-[430px] overflow-auto rounded-xl border border-slate-200">
+          <div className="mt-4 max-h-[380px] overflow-auto rounded-xl border border-slate-200">
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="sticky top-0 bg-slate-50 text-slate-600">
                 <tr>
@@ -300,30 +432,20 @@ export function VoiceRouterTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {(batchResult
-                  ? batchResult.results
-                  : state.sampleOutcomes.map(
-                      (s): BatchResultItem => ({
-                        label: s.label,
-                        note: s.note,
-                        statusCode: 0,
-                        durationMs: 0,
-                        response: {
-                          ok: true,
-                          data: {
-                            customer_number: s.payload.customer_number,
-                            issue: s.payload.issue,
-                            timestamp: s.payload.timestamp,
-                            service: s.payload.service,
-                            day_ist: s.payload.timestamp.slice(0, 10),
-                          },
-                        },
-                      }),
-                    )
-                ).map((item) => {
+                {displayRows.map((item, rowIdx) => {
                   const res = item.response;
+                  const isSelected = selectedSampleLabel === item.label;
                   return (
-                    <tr key={item.label} className="hover:bg-slate-50/70">
+                    <tr
+                      key={item.label}
+                      style={{ animationDelay: `${rowIdx * 30}ms` }}
+                      onClick={() =>
+                        setSelectedSampleLabel((prev) => (prev === item.label ? null : item.label))
+                      }
+                      className={`animate-msg-in cursor-pointer transition ${
+                        isSelected ? 'bg-sky-50/80' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
                       <td className="whitespace-nowrap px-3 py-2.5 font-semibold text-slate-800">
                         {item.label}
                       </td>
@@ -365,11 +487,22 @@ export function VoiceRouterTab({
               </tbody>
             </table>
           </div>
+
+          {selectedSample && (
+            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+              <div className="font-semibold text-slate-900">
+                {selectedSample.label}: {selectedSample.note}
+              </div>
+              <pre className="mt-1.5 overflow-x-auto font-mono text-[11px] text-slate-600">
+                {JSON.stringify(selectedSample.response.data, null, 2)}
+              </pre>
+            </div>
+          )}
         </section>
 
         {/* Right: Single Payload & Security Tester */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-5">
-          <h2 className="text-base font-semibold text-slate-900">
+        <section className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm lg:col-span-5">
+          <h2 className="text-base font-bold text-slate-900">
             Webhook &amp; Security Edge-Case Tester
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
@@ -390,7 +523,7 @@ export function VoiceRouterTab({
                 key={p.id}
                 type="button"
                 onClick={() => applyPreset(p.id)}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800"
+                className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800"
               >
                 {p.label}
               </button>
@@ -399,7 +532,9 @@ export function VoiceRouterTab({
 
           <form onSubmit={handleSendSingle} className="mt-4 space-y-3">
             <div>
-              <label className="block text-xs font-medium text-slate-700">Customer Number (stored as text)</label>
+              <label className="block text-xs font-medium text-slate-700">
+                Customer Number (stored as text)
+              </label>
               <input
                 type="text"
                 value={customerNumber}
@@ -509,8 +644,12 @@ export function VoiceRouterTab({
                       : 'bg-rose-500/20 text-rose-300'
                   }`}
                 >
-                  {singleOutput.statusCode >= 400 && <AlertCircle className="h-3 w-3" />}
-                  HTTP {singleOutput.statusCode}
+                  {singleOutput.statusCode === 0 || singleOutput.statusCode >= 400 ? (
+                    <AlertCircle className="h-3 w-3" />
+                  ) : null}
+                  {singleOutput.statusCode === 0
+                    ? 'OFFLINE / UNREACHABLE'
+                    : `HTTP ${singleOutput.statusCode}`}
                 </span>
               </div>
               <pre className="max-h-48 overflow-auto font-mono text-[11px] leading-relaxed text-slate-200">
@@ -543,9 +682,11 @@ function KpiCard({
   };
 
   return (
-    <div className={`rounded-2xl border p-4 shadow-sm ${toneStyles[tone]}`}>
+    <div className={`card-interactive rounded-2xl border p-4 shadow-sm ${toneStyles[tone]}`}>
       <div className="text-xs font-medium text-slate-500">{label}</div>
-      <div className="mt-1 text-2xl font-bold tracking-tight tabular-nums">{value}</div>
+      <div className="mt-1 text-2xl font-extrabold tracking-tight tabular-nums">
+        <AnimatedNumber value={value} />
+      </div>
     </div>
   );
 }

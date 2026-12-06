@@ -17,6 +17,7 @@ async function runE2e() {
     webhookSecret: 'e2e-verify-secret',
     emailMode: 'simulator',
     testRecipientEmail: 'e2e-test@medibuddy-demo.local',
+    dbDriver: 'sqlite',
     dbPath: ':memory:',
   };
 
@@ -41,13 +42,20 @@ async function runE2e() {
     const notFoundJson = await notFoundRes.json();
     assert.equal(notFoundJson.ok, false);
 
-    // 2. Verify /api/health returns metadata without exposing secret
+    // 2. Verify /api/health and /healthz return metadata without exposing secret
     const healthRes = await fetch(`${srv.baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.authConfigured, true);
+    assert.equal(healthJson.dbDriver, 'sqlite');
     assert.equal(JSON.stringify(healthJson).includes(config.webhookSecret), false);
+
+    const healthzRes = await fetch(`${srv.baseUrl}/healthz`);
+    assert.equal(healthzRes.status, 200);
+    const healthzJson = await healthzRes.json();
+    assert.equal(healthzJson.ok, true);
+    assert.equal(healthzJson.status, 'healthy');
 
     // 3. Run full 12-request concurrent simulator batch
     const batchRes = await fetch(`${srv.baseUrl}/api/simulator/run-batch`, {
@@ -113,6 +121,46 @@ async function runE2e() {
     const wordCount = answerProse.split(/\s+/).filter(Boolean).length;
     assert.ok(wordCount > 50 && wordCount <= 200, `Personal answer must be <= 200 words, got ${wordCount}`);
 
+    // 5b. Verify AI Doctor Bot live Ollama status + chat + complete-call routing
+    const docStatusRes = await fetch(`${srv.baseUrl}/api/doctor-bot/status`);
+    const docStatusJson = await docStatusRes.json();
+    assert.ok(docStatusRes.status === 200 || docStatusRes.status === 503);
+    if (docStatusJson.connected && docStatusJson.models.length > 0) {
+      const chatRes = await fetch(`${srv.baseUrl}/api/doctor-bot/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'i hae fever',
+          model: docStatusJson.defaultModel,
+        }),
+      });
+      const chatJson = await chatRes.json();
+      assert.equal(chatRes.status, 200, `Live Ollama chat failed: ${JSON.stringify(chatJson)}`);
+      assert.equal(chatJson.ok, true);
+      assert.ok(chatJson.reply.length > 20, 'Expected substantial doctor advice from live Ollama');
+      assert.ok(chatJson.spokenText.length > 20);
+      console.log(`[E2E] Live Ollama (${chatJson.model}) answered in ${chatJson.latencyMs}ms: ${chatJson.reply.slice(0, 140)}...`);
+
+      const historyRes = await fetch(`${srv.baseUrl}/api/doctor-bot/history`);
+      assert.equal(historyRes.status, 200);
+      const historyJson = await historyRes.json();
+      assert.ok(Array.isArray(historyJson.consultations) && historyJson.consultations.length >= 1);
+    }
+
+    const completeVoiceRes = await fetch(`${srv.baseUrl}/api/doctor-bot/complete-call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_number: 'E2E-VOICE-01',
+        issue: 'HUMAN_AGENT_REQUEST',
+        service: 'ONLINE_CONSULTATION',
+      }),
+    });
+    assert.equal(completeVoiceRes.status, 200);
+    const completeVoiceJson = await completeVoiceRes.json();
+    assert.equal(completeVoiceJson.route, 'Non-FCR');
+    assert.equal(completeVoiceJson.emailStatus, 'SENT');
+
     // 6. Verify reset endpoint clears state
     const resetRes = await fetch(`${srv.baseUrl}/api/simulator/reset`, { method: 'POST' });
     assert.equal(resetRes.status, 200);
@@ -121,13 +169,16 @@ async function runE2e() {
 
     // 7. Verify generated submission folder artifacts exist on disk
     for (const file of [
+      'data/medibuddy.db',
+      'database/medibuddy_mysql.sql',
+      'database/medibuddy_sqlite.sql',
       'submission/medibuddy-voice-ai-routing.n8n.json',
       'submission/implementation-note.md',
       'submission/case-study-1-control-tower.md',
       'submission/sample-google-sheet.xlsx',
       'submission/SUBMISSION_CHECKLIST.md',
     ]) {
-      assert.ok(fs.existsSync(path.resolve(process.cwd(), file)), `Missing submission artifact: ${file}`);
+      assert.ok(fs.existsSync(path.resolve(process.cwd(), file)), `Missing artifact: ${file}`);
     }
 
     console.log('[E2E] All production UI, API, export, and submission checks passed!');

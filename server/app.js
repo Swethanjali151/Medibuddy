@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { ALLOWED_ISSUES, ALLOWED_SERVICES } from './config.js';
-import { createDatabase } from './db.js';
+import { initializeDatabase } from './dbFactory.js';
 import { createEmailService } from './emailService.js';
 import { buildCsvString, buildSanitizedN8nWorkflowJson, buildWorkbookBuffer } from './exportService.js';
+import { createOllamaService } from './ollamaService.js';
 import { processWebhookRequest } from './routerEngine.js';
 import { EXPECTED_SAMPLE_SUMMARY, SAMPLE_CALL_OUTCOMES } from './sampleData.js';
 import {
@@ -12,18 +13,45 @@ import {
   buildImplementationNoteMarkdown,
   buildSubmissionChecklistMarkdown,
 } from './submissionDocs.js';
+import { formatIstIsoTimestamp } from './validator.js';
 
 /**
  * Create the Express application with injected config/dependencies for clean testing and runtime use.
  */
-export function createApp({ config, db, emailService, getBaseUrl }) {
+export function createApp({ config, db, emailService, ollamaService, getBaseUrl }) {
+  const activeOllama = ollamaService || createOllamaService(config);
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
+
+  async function dispatchInternalWebhook({ payload, secretToSend, simulateFailure = false }) {
+    const baseUrl = getBaseUrl?.();
+    if (baseUrl && !simulateFailure) {
+      const response = await fetch(`${baseUrl}/api/webhook/call-outcome`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-secret': secretToSend,
+        },
+        body: JSON.stringify(payload),
+      });
+      return { statusCode: response.status, body: await response.json() };
+    }
+
+    return processWebhookRequest({
+      headers: { 'x-webhook-secret': secretToSend },
+      body: payload,
+      config,
+      db,
+      emailService,
+      testOptions: { simulateFailure: Boolean(simulateFailure) },
+    });
+  }
 
   // Catch malformed JSON bodies cleanly instead of falling back to HTML error responses
   app.use((err, _req, res, next) => {
     if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-      db.recordRejection(400, 'Malformed JSON request body', err.body || '');
+      Promise.resolve(db.recordRejection(400, 'Malformed JSON request body', err.body || '')).catch(() => {});
       return res.status(400).json({ ok: false, error: 'Malformed JSON request body' });
     }
     return next(err);
@@ -41,21 +69,82 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
     return res.status(result.statusCode).json(result.body);
   });
 
-  // Safe health & metadata (never exposes WEBHOOK_SECRET or SMTP credentials)
+  // Safe health & metadata (never exposes WEBHOOK_SECRET, SMTP, or MySQL passwords)
   app.get('/api/health', (_req, res) => {
+    const dbMeta = db.getMeta?.() || { driver: 'sqlite', target: config.dbPath };
     res.json({
       ok: true,
       service: 'MediBuddy Voice AI Post-Call Router',
       emailMode: emailService.getMode(),
       testRecipientEmail: config.testRecipientEmail,
       authConfigured: Boolean(config.webhookSecret),
+      ollamaModel: config.ollamaModel,
+      dbDriver: dbMeta.driver,
+      dbTarget: dbMeta.target,
       allowedIssues: ALLOWED_ISSUES,
       allowedServices: ALLOWED_SERVICES,
     });
   });
 
-  app.get('/api/state', (_req, res) => {
-    const state = db.getState();
+  // Standard cloud platform / Kubernetes health probe
+  app.get('/healthz', (_req, res) => {
+    const dbMeta = db.getMeta?.() || { driver: 'sqlite', target: config.dbPath };
+    res.json({
+      ok: true,
+      status: 'healthy',
+      driver: dbMeta.driver,
+      uptimeSeconds: Math.round(process.uptime()),
+    });
+  });
+
+  // Ollama AI Doctor Voice Bot routes
+  app.get('/api/doctor-bot/status', async (_req, res) => {
+    const status = await activeOllama.getStatus();
+    res.status(status.connected ? 200 : 503).json(status);
+  });
+
+  app.get('/api/doctor-bot/history', async (req, res) => {
+    const rows = (await db.getDoctorConsultations?.(req.query.limit)) || [];
+    res.json({ ok: true, consultations: rows });
+  });
+
+  app.post('/api/doctor-bot/chat', async (req, res) => {
+    const body = req.body || {};
+    const result = await activeOllama.askDoctor(body);
+    if (result.statusCode === 200 && result.body?.ok && db.insertDoctorConsultation) {
+      await db.insertDoctorConsultation({
+        customer_number: typeof body.customer_number === 'string' && body.customer_number.trim() ? body.customer_number.trim() : 'VOICE-PT-1001',
+        model_used: result.body.model,
+        patient_message: String(body.message || '').trim(),
+        doctor_reply: result.body.reply,
+        spoken_text: result.body.spokenText,
+        urgency: result.body.urgency,
+        red_flags: result.body.redFlags,
+        suggested_issue: result.body.suggestedRoute?.issue,
+        suggested_service: result.body.suggestedRoute?.service,
+        latency_ms: result.body.latencyMs,
+      });
+    }
+    return res.status(result.statusCode).json(result.body);
+  });
+
+  app.post('/api/doctor-bot/complete-call', async (req, res) => {
+    const { customer_number, issue, service, timestamp } = req.body || {};
+    const payload = {
+      customer_number,
+      issue,
+      service,
+      timestamp: typeof timestamp === 'string' && timestamp.trim() ? timestamp.trim() : formatIstIsoTimestamp(new Date()),
+    };
+    const out = await dispatchInternalWebhook({
+      payload,
+      secretToSend: config.webhookSecret,
+    });
+    return res.status(out.statusCode).json(out.body);
+  });
+
+  app.get('/api/state', async (_req, res) => {
+    const state = await db.getState();
     res.json({
       ...state,
       sampleOutcomes: SAMPLE_CALL_OUTCOMES,
@@ -67,7 +156,7 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
   app.post('/api/simulator/run-batch', async (req, res) => {
     const resetFirst = req.body?.resetFirst !== false;
     if (resetFirst) {
-      db.resetAll();
+      await db.resetAll();
     }
 
     const baseUrl = getBaseUrl?.();
@@ -112,7 +201,7 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
       }),
     );
 
-    const state = db.getState();
+    const state = await db.getState();
     res.json({
       ok: true,
       elapsedMs: Date.now() - startedAt,
@@ -126,40 +215,22 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
   app.post('/api/simulator/send', async (req, res) => {
     const { payload, useValidSecret = true, customSecret = '', simulateFailure = false } = req.body || {};
     const secretToSend = useValidSecret ? config.webhookSecret : customSecret;
-    const baseUrl = getBaseUrl?.();
-
-    if (baseUrl && !simulateFailure) {
-      const response = await fetch(`${baseUrl}/api/webhook/call-outcome`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-webhook-secret': secretToSend,
-        },
-        body: JSON.stringify(payload),
-      });
-      const json = await response.json();
-      return res.status(response.status).json(json);
-    }
-
-    const out = await processWebhookRequest({
-      headers: { 'x-webhook-secret': secretToSend },
-      body: payload,
-      config,
-      db,
-      emailService,
-      testOptions: { simulateFailure: Boolean(simulateFailure) },
+    const out = await dispatchInternalWebhook({
+      payload,
+      secretToSend,
+      simulateFailure,
     });
     return res.status(out.statusCode).json(out.body);
   });
 
-  app.post('/api/simulator/reset', (_req, res) => {
-    db.resetAll();
-    res.json({ ok: true, state: db.getState() });
+  app.post('/api/simulator/reset', async (_req, res) => {
+    await db.resetAll();
+    res.json({ ok: true, state: await db.getState() });
   });
 
   // Export 2-tab Excel workbook ready for Google Sheets import
   app.get('/api/export/xlsx', async (_req, res) => {
-    const buffer = await buildWorkbookBuffer(db.getState());
+    const buffer = await buildWorkbookBuffer(await db.getState());
     res.setHeader(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -169,12 +240,12 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
   });
 
   // Export CSV per sub-sheet
-  app.get('/api/export/csv/:sheet', (req, res) => {
+  app.get('/api/export/csv/:sheet', async (req, res) => {
     const sheet = req.params.sheet;
     if (sheet !== 'fcr' && sheet !== 'non-fcr') {
       return res.status(400).json({ ok: false, error: 'sheet must be fcr or non-fcr' });
     }
-    const csv = buildCsvString(db.getState(), sheet);
+    const csv = buildCsvString(await db.getState(), sheet);
     const filename = sheet === 'fcr' ? 'FCR_Requests.csv' : 'Non_FCR_Requests.csv';
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -225,11 +296,20 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
 
   // Serve built React SPA when client/dist exists
   const clientDistDir = path.resolve(process.cwd(), 'client', 'dist');
-  if (fs.existsSync(clientDistDir)) {
+  const clientIndexHtml = path.join(clientDistDir, 'index.html');
+  if (fs.existsSync(clientIndexHtml)) {
     app.use(express.static(clientDistDir));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
-      return res.sendFile(path.join(clientDistDir, 'index.html'));
+      return res.sendFile(clientIndexHtml);
+    });
+  } else {
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      return res.status(503).json({
+        ok: false,
+        error: 'Frontend build (client/dist) not found. Run "npm run build" before starting the server.',
+      });
     });
   }
 
@@ -239,39 +319,50 @@ export function createApp({ config, db, emailService, getBaseUrl }) {
 /**
  * Convenience helper to start an HTTP server with full wiring.
  */
-export async function startServer(config) {
-  const db = createDatabase(config.dbPath);
+export async function startServer(config, deps = {}) {
+  const db = deps.db || (await initializeDatabase(config));
   const emailService = createEmailService(config);
+  const ollamaService = deps.ollamaService || createOllamaService(config);
   let activeBaseUrl = '';
 
   const app = createApp({
     config,
     db,
     emailService,
+    ollamaService,
     getBaseUrl: () => activeBaseUrl,
   });
 
+  const listenHost = config.host || '127.0.0.1';
   const server = await new Promise((resolve, reject) => {
-    const instance = app.listen(config.port, '127.0.0.1', () => resolve(instance));
+    const instance = app.listen(config.port, listenHost, () => resolve(instance));
     instance.on('error', reject);
   });
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  activeBaseUrl = `http://127.0.0.1:${actualPort}`;
+  const connectHost = listenHost === '0.0.0.0' || listenHost === '::' ? '127.0.0.1' : listenHost;
+  activeBaseUrl = `http://${connectHost}:${actualPort}`;
+
+  if (!deps.ollamaService && config.nodeEnv !== 'test') {
+    void ollamaService.warmUp?.();
+  }
 
   return {
     app,
     server,
     db,
+    dbMeta: db.getMeta?.() || { driver: 'sqlite', target: config.dbPath },
     emailService,
+    listenHost,
     port: actualPort,
     baseUrl: activeBaseUrl,
     async stop() {
+      server.closeAllConnections?.();
       await new Promise((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
-      db.close();
+      await db.close();
     },
   };
 }

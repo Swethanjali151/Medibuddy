@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Check, Copy, Download, GitMerge, ShieldCheck, Sliders } from 'lucide-react';
+import { Check, Copy, Download, GitMerge, RotateCcw, ShieldCheck, Sliders } from 'lucide-react';
+import { copyToClipboard } from '../utils/clipboard';
 import {
   CONSULTATION_METRICS,
   DEFAULT_PERSONAL_ANSWER,
@@ -54,8 +55,23 @@ const SCENARIO_PRESETS: Record<string, { label: string; orderValue: number; isAc
   },
 };
 
-export function ControlTowerTab() {
+const SLA_SERIES = [
+  { day: 'Mon', baseline: 93, current: 91 },
+  { day: 'Tue', baseline: 92, current: 88 },
+  { day: 'Wed', baseline: 92, current: 82 },
+  { day: 'Thu', baseline: 91, current: 77 },
+  { day: 'Fri', baseline: 93, current: 74 },
+  { day: 'Sat', baseline: 91, current: 71 },
+  { day: 'Sun', baseline: 92, current: 63 },
+];
+
+interface ControlTowerTabProps {
+  onNotify?: (message: string, tone?: 'success' | 'info') => void;
+}
+
+export function ControlTowerTab({ onNotify }: ControlTowerTabProps) {
   const [selectedBranchId, setSelectedBranchId] = useState(ISSUE_TREE_BRANCHES[1].id);
+  const [activeSlaIdx, setActiveSlaIdx] = useState(6);
   const [scenarioKey, setScenarioKey] = useState<'full' | 'split' | 'lowValueSplit'>('split');
   const [weights, setWeights] = useState({
     fill: 35,
@@ -96,15 +112,18 @@ export function ControlTowerTab() {
   const wordCount = personalAnswer.trim() ? personalAnswer.trim().split(/\s+/).length : 0;
 
   const handleCopyPersonal = async () => {
-    await navigator.clipboard.writeText(personalAnswer);
-    setCopiedAnswer(true);
-    setTimeout(() => setCopiedAnswer(false), 2000);
+    const ok = await copyToClipboard(personalAnswer);
+    if (ok) {
+      setCopiedAnswer(true);
+      onNotify?.('Personal Question answer copied to clipboard');
+      setTimeout(() => setCopiedAnswer(false), 2000);
+    }
   };
 
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+      <section className="card-interactive flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-3 py-1 text-xs font-semibold text-sky-700">
             Selected Case Study: Case Study 1 — Control Tower
@@ -120,7 +139,7 @@ export function ControlTowerTab() {
         <a
           href="/api/export/doc/case-study-1"
           download="case-study-1-control-tower.md"
-          className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700"
+          className="btn-shimmer inline-flex items-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700"
         >
           <Download className="h-4 w-4" />
           Download Case Study (.md)
@@ -177,9 +196,100 @@ export function ControlTowerTab() {
               Task 2: Root Cause Issue Tree — 10-Min Call SLA Drop (92% &rarr; 78%)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Select a diagnostic branch below to inspect first checks, required telemetry, likely causes, and immediate actions.
+              Select a day on the SLA trend or click a diagnostic branch below to inspect root causes and actions.
             </p>
           </div>
+        </div>
+
+        {/* Interactive SVG SLA Trend Visual */}
+        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-800">
+              Weekly 10-Min Connect SLA Trend (Baseline 92% vs Last Week 78% avg)
+            </span>
+            <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700 shadow-sm">
+              {SLA_SERIES[activeSlaIdx].day}: Baseline {SLA_SERIES[activeSlaIdx].baseline}% vs Actual{' '}
+              <span className="text-rose-600">{SLA_SERIES[activeSlaIdx].current}%</span>
+            </span>
+          </div>
+
+          <svg viewBox="0 0 600 130" className="h-32 w-full overflow-visible">
+            {[60, 75, 90].map((val) => {
+              const y = 110 - ((val - 55) / 45) * 90;
+              return (
+                <g key={val}>
+                  <line x1="36" y1={y} x2="580" y2={y} stroke="#E2E8F0" strokeDasharray="3 3" />
+                  <text x="6" y={y + 4} fontSize="10" fill="#64748B">
+                    {val}%
+                  </text>
+                </g>
+              );
+            })}
+            <polyline
+              fill="none"
+              stroke="#0284C7"
+              strokeWidth="2.5"
+              strokeDasharray="5 4"
+              points={SLA_SERIES.map((d, i) => {
+                const x = 60 + i * 84;
+                const y = 110 - ((d.baseline - 55) / 45) * 90;
+                return `${x},${y}`;
+              }).join(' ')}
+            />
+            <polyline
+              fill="none"
+              stroke="#E11D48"
+              strokeWidth="3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="animate-chart-draw"
+              points={SLA_SERIES.map((d, i) => {
+                const x = 60 + i * 84;
+                const y = 110 - ((d.current - 55) / 45) * 90;
+                return `${x},${y}`;
+              }).join(' ')}
+            />
+            {SLA_SERIES.map((d, i) => {
+              const x = 60 + i * 84;
+              const yCur = 110 - ((d.current - 55) / 45) * 90;
+              const yBase = 110 - ((d.baseline - 55) / 45) * 90;
+              const selected = activeSlaIdx === i;
+              return (
+                <g
+                  key={d.day}
+                  onClick={() => setActiveSlaIdx(i)}
+                  className="cursor-pointer"
+                >
+                  <circle cx={x} cy={yBase} r="3.5" fill="#0284C7" />
+                  {selected && (
+                    <circle cx={x} cy={yCur} r="8" fill="none" stroke="#E11D48" strokeWidth="1.5" opacity="0.6">
+                      <animate attributeName="r" values="5;12;5" dur="2.2s" repeatCount="indefinite" />
+                      <animate attributeName="opacity" values="0.7;0;0.7" dur="2.2s" repeatCount="indefinite" />
+                    </circle>
+                  )}
+                  <circle
+                    cx={x}
+                    cy={yCur}
+                    r={selected ? '6' : '4.5'}
+                    fill={selected ? '#BE123C' : '#E11D48'}
+                    stroke="#FFFFFF"
+                    strokeWidth="2"
+                    className="transition-all duration-200"
+                  />
+                  <text
+                    x={x}
+                    y="126"
+                    textAnchor="middle"
+                    fontSize="11"
+                    fontWeight={selected ? '700' : '500'}
+                    fill={selected ? '#0F172A' : '#64748B'}
+                  >
+                    {d.day}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
         </div>
 
         <div className="mt-4 grid gap-4 md:grid-cols-12">
@@ -385,7 +495,12 @@ export function ControlTowerTab() {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {scoredPartners.map((p, idx) => (
-                    <tr key={p.name} className={idx === 0 ? 'bg-sky-50/50' : ''}>
+                    <tr
+                      key={p.name}
+                      className={`transition-colors duration-300 ${
+                        idx === 0 ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
                       <td className="px-3.5 py-2.5 font-semibold text-slate-900">
                         #{idx + 1} {p.name}
                       </td>
@@ -395,7 +510,17 @@ export function ControlTowerTab() {
                       <td className="px-3.5 py-2.5 font-mono tabular-nums">{p.otdSla}%</td>
                       <td className="px-3.5 py-2.5 font-mono tabular-nums">{p.etaHours}h</td>
                       <td className="px-3.5 py-2.5 font-mono font-bold text-sky-700 tabular-nums">
-                        {p.score} / 100
+                        <div className="flex items-center gap-2">
+                          <div className="h-2 w-16 overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className={`h-full rounded-full transition-all duration-500 ease-out ${
+                                idx === 0 ? 'bg-sky-600' : 'bg-slate-400'
+                              }`}
+                              style={{ width: `${Math.min(100, Math.max(0, p.score))}%` }}
+                            />
+                          </div>
+                          <span>{p.score} / 100</span>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -446,6 +571,17 @@ export function ControlTowerTab() {
             >
               {wordCount} / 200 words
             </span>
+            <button
+              type="button"
+              onClick={() => {
+                setPersonalAnswer(DEFAULT_PERSONAL_ANSWER);
+                onNotify?.('Personal answer restored to default draft', 'info');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Draft
+            </button>
             <button
               type="button"
               onClick={handleCopyPersonal}

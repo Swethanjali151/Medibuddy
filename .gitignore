@@ -3,6 +3,9 @@ client/node_modules/
 client/dist/
 *.tsbuildinfo
 .env
+.env.*
+!.env.example
+*.log
 data/
 *.db
 *.db-wal

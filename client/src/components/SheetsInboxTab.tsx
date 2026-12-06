@@ -1,36 +1,94 @@
-import { useState } from 'react';
-import { Download, Mail, ShieldOff, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Copy, Download, Mail, Search, ShieldOff, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { AppStateResponse } from '../types';
+import type { AppStateResponse, EmailStatus } from '../types';
+import { copyToClipboard } from '../utils/clipboard';
 
 interface SheetsInboxTabProps {
   state: AppStateResponse;
   onStateUpdated: () => Promise<void>;
+  onNotify?: (message: string, tone?: 'success' | 'info') => void;
 }
 
 type SubView = 'fcr' | 'non-fcr' | 'inbox' | 'rejections';
 
-export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
+export function SheetsInboxTab({ state, onStateUpdated, onNotify }: SheetsInboxTabProps) {
   const [subView, setSubView] = useState<SubView>('fcr');
   const [selectedEmailId, setSelectedEmailId] = useState<number | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | EmailStatus>('ALL');
+
+  const q = searchQuery.trim().toLowerCase();
+
+  const filteredFcr = useMemo(() => {
+    if (!q) return state.fcrRequests;
+    return state.fcrRequests.filter(
+      (r) =>
+        r.customer_number.toLowerCase().includes(q) ||
+        r.issue.toLowerCase().includes(q) ||
+        r.service.toLowerCase().includes(q) ||
+        r.day_ist.toLowerCase().includes(q),
+    );
+  }, [state.fcrRequests, q]);
+
+  const filteredNonFcr = useMemo(() => {
+    return state.nonFcrRequests.filter((r) => {
+      if (statusFilter !== 'ALL' && r.email_status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        r.customer_number.toLowerCase().includes(q) ||
+        r.issue.toLowerCase().includes(q) ||
+        r.service.toLowerCase().includes(q) ||
+        r.day_ist.toLowerCase().includes(q)
+      );
+    });
+  }, [state.nonFcrRequests, statusFilter, q]);
+
+  const filteredEmails = useMemo(() => {
+    if (!q) return state.emails;
+    return state.emails.filter(
+      (e) =>
+        e.customer_number.toLowerCase().includes(q) ||
+        e.subject.toLowerCase().includes(q) ||
+        e.service.toLowerCase().includes(q) ||
+        e.day_ist.toLowerCase().includes(q),
+    );
+  }, [state.emails, q]);
 
   const selectedEmail =
-    state.emails.find((e) => e.id === selectedEmailId) || state.emails[0] || null;
+    filteredEmails.find((e) => e.id === selectedEmailId) || filteredEmails[0] || null;
 
   const handleReset = async () => {
     setResetting(true);
+    setResetError(null);
     try {
       await api.resetAll();
       await onStateUpdated();
+      onNotify?.('Cleared all sheet logs, emails, and rejections', 'info');
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Failed to clear logs');
     } finally {
       setResetting(false);
     }
   };
 
+  const handleCopyEmail = async (body: string) => {
+    const ok = await copyToClipboard(body);
+    if (ok) onNotify?.('Email body copied to clipboard');
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+      {resetError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+          {resetError}
+        </div>
+      )}
+
+      {/* Navigation & Export Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
         <div className="flex flex-wrap gap-1.5">
           {[
             { id: 'fcr' as const, label: `FCR_Requests (${state.fcrRequests.length})` },
@@ -57,7 +115,7 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
           <a
             href="/api/export/xlsx"
             download="MediBuddy_Voice_AI_Logs.xlsx"
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+            className="btn-shimmer inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
           >
             <Download className="h-3.5 w-3.5" />
             Export .xlsx (2 Sub-Sheets)
@@ -88,11 +146,46 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
         </div>
       </div>
 
+      {/* Live Search & Filter Strip */}
+      {subView !== 'rejections' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-sm">
+          <div className="relative min-w-[220px] flex-1">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search by Customer Number, Issue, Service, or IST Day..."
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-8 pr-3 text-xs text-slate-900 transition focus:border-sky-500 focus:bg-white focus:outline-none"
+            />
+          </div>
+
+          {subView === 'non-fcr' && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['ALL', 'SENT', 'DUPLICATE_SUPPRESSED', 'FAILED'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                    statusFilter === st
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Sub-view Content */}
       {subView === 'fcr' && (
-        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <section className="card-interactive overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
           <div className="border-b border-slate-100 px-5 py-3.5">
-            <h3 className="text-sm font-semibold text-slate-900">Sub-sheet: FCR_Requests</h3>
+            <h3 className="text-sm font-bold text-slate-900">Sub-sheet: FCR_Requests</h3>
             <p className="text-xs text-slate-500">
               Logs every valid APPOINTMENT_RESCHEDULE &amp; APPOINTMENT_STATUS call including repeats (no email sent).
             </p>
@@ -109,15 +202,21 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {state.fcrRequests.length === 0 ? (
+                {filteredFcr.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-4 py-10 text-center text-slate-500">
-                      No FCR rows logged yet. Run the 12-request test in the Voice AI Router tab.
+                      {state.fcrRequests.length === 0
+                        ? 'No FCR rows logged yet. Run the 12-request test in the Voice AI Router tab.'
+                        : 'No matching FCR rows for your search.'}
                     </td>
                   </tr>
                 ) : (
-                  state.fcrRequests.map((r) => (
-                    <tr key={r.id} className="hover:bg-slate-50/70">
+                  filteredFcr.map((r, idx) => (
+                    <tr
+                      key={r.id}
+                      style={{ animationDelay: `${Math.min(idx, 12) * 35}ms` }}
+                      className="animate-msg-in transition-colors hover:bg-slate-50/70"
+                    >
                       <td className="whitespace-nowrap px-4 py-3 font-mono font-medium text-slate-900">
                         {r.customer_number}
                       </td>
@@ -143,9 +242,9 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
       )}
 
       {subView === 'non-fcr' && (
-        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <section className="card-interactive overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
           <div className="border-b border-slate-100 px-5 py-3.5">
-            <h3 className="text-sm font-semibold text-slate-900">Sub-sheet: Non_FCR_Requests</h3>
+            <h3 className="text-sm font-bold text-slate-900">Sub-sheet: Non_FCR_Requests</h3>
             <p className="text-xs text-slate-500">
               Logs Non-FCR escalations with deduplication per (Customer Number, Issue, Service, Day IST).
             </p>
@@ -164,15 +263,21 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {state.nonFcrRequests.length === 0 ? (
+                {filteredNonFcr.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="px-4 py-10 text-center text-slate-500">
-                      No Non-FCR rows logged yet. Run the 12-request test in the Voice AI Router tab.
+                      {state.nonFcrRequests.length === 0
+                        ? 'No Non-FCR rows logged yet. Run the 12-request test in the Voice AI Router tab.'
+                        : 'No matching Non-FCR rows for your filter.'}
                     </td>
                   </tr>
                 ) : (
-                  state.nonFcrRequests.map((r) => (
-                    <tr key={r.id} className="hover:bg-slate-50/70">
+                  filteredNonFcr.map((r, idx) => (
+                    <tr
+                      key={r.id}
+                      style={{ animationDelay: `${Math.min(idx, 12) * 35}ms` }}
+                      className="animate-msg-in transition-colors hover:bg-slate-50/70"
+                    >
                       <td className="whitespace-nowrap px-4 py-3 font-mono font-medium text-slate-900">
                         {r.customer_number}
                       </td>
@@ -212,24 +317,25 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
       )}
 
       {subView === 'inbox' && (
-        <section className="grid overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm md:grid-cols-12">
+        <section className="grid overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm md:grid-cols-12">
           <div className="border-b border-slate-200 md:col-span-5 md:border-b-0 md:border-r">
-            <div className="border-b border-slate-100 px-4 py-3 text-xs font-semibold text-slate-700">
-              Captured Non-FCR Email Alerts ({state.emails.length})
+            <div className="border-b border-slate-100 px-4 py-3 text-xs font-bold text-slate-700">
+              Captured Non-FCR Email Alerts ({filteredEmails.length})
             </div>
             <div className="max-h-[460px] divide-y divide-slate-100 overflow-y-auto">
-              {state.emails.length === 0 ? (
+              {filteredEmails.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
-                  No emails dispatched yet.
+                  No matching emails dispatched yet.
                 </div>
               ) : (
-                state.emails.map((email) => (
+                filteredEmails.map((email, idx) => (
                   <button
                     key={email.id}
                     type="button"
                     onClick={() => setSelectedEmailId(email.id)}
-                    className={`w-full px-4 py-3 text-left transition ${
-                      selectedEmail?.id === email.id ? 'bg-sky-50' : 'hover:bg-slate-50'
+                    style={{ animationDelay: `${Math.min(idx, 10) * 30}ms` }}
+                    className={`animate-msg-in w-full px-4 py-3 text-left transition ${
+                      selectedEmail?.id === email.id ? 'bg-sky-50 shadow-inner' : 'hover:bg-slate-50'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -258,20 +364,30 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
 
           <div className="p-5 md:col-span-7">
             {selectedEmail ? (
-              <div className="space-y-4">
+              <div key={selectedEmail.id} className="animate-fade-in space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                   <div>
                     <div className="flex items-center gap-2 text-xs text-slate-500">
                       <Mail className="h-3.5 w-3.5 text-sky-600" />
                       To: <span className="font-medium text-slate-800">{selectedEmail.recipient}</span>
                     </div>
-                    <h4 className="mt-1 text-base font-semibold text-slate-900">
+                    <h4 className="mt-1 text-base font-bold text-slate-900">
                       {selectedEmail.subject}
                     </h4>
                   </div>
-                  <span className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] text-slate-600">
-                    mode: {selectedEmail.delivery_mode}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] text-slate-600">
+                      mode: {selectedEmail.delivery_mode}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyEmail(selectedEmail.body)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy
+                    </button>
+                  </div>
                 </div>
 
                 <pre className="whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-800">
@@ -306,9 +422,9 @@ export function SheetsInboxTab({ state, onStateUpdated }: SheetsInboxTabProps) {
       )}
 
       {subView === 'rejections' && (
-        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <section className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
           <div className="border-b border-slate-100 px-5 py-3.5">
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
               <ShieldOff className="h-4 w-4 text-rose-600" />
               Rejected Webhook Requests (Zero Sheet Writes, Zero Emails)
             </h3>

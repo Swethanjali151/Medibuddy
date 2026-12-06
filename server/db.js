@@ -73,6 +73,34 @@ export function createDatabase(dbPath) {
       payload_preview TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS doctor_consultations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_number TEXT NOT NULL,
+      model_used TEXT NOT NULL,
+      patient_message TEXT NOT NULL,
+      doctor_reply TEXT NOT NULL,
+      spoken_text TEXT NOT NULL,
+      urgency TEXT NOT NULL CHECK(urgency IN ('ROUTINE', 'EMERGENCY')) DEFAULT 'ROUTINE',
+      red_flags TEXT,
+      suggested_issue TEXT,
+      suggested_service TEXT,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_fcr_customer_day ON fcr_requests (customer_number, day_ist);
+    CREATE INDEX IF NOT EXISTS idx_non_fcr_dedup ON non_fcr_requests (dedup_key);
+    CREATE INDEX IF NOT EXISTS idx_consult_customer ON doctor_consultations (customer_number);
+
+    CREATE VIEW IF NOT EXISTS vw_daily_call_summary AS
+    SELECT day_ist, 'FCR' AS route, issue, service, COUNT(*) AS total_calls
+    FROM fcr_requests
+    GROUP BY day_ist, issue, service
+    UNION ALL
+    SELECT day_ist, 'Non-FCR' AS route, issue, service, COUNT(*) AS total_calls
+    FROM non_fcr_requests
+    GROUP BY day_ist, issue, service;
   `);
 
   const insertFcrStmt = db.prepare(`
@@ -114,6 +142,13 @@ export function createDatabase(dbPath) {
     VALUES (?, ?, ?, ?)
   `);
 
+  const insertConsultationStmt = db.prepare(`
+    INSERT INTO doctor_consultations (
+      customer_number, model_used, patient_message, doctor_reply, spoken_text,
+      urgency, red_flags, suggested_issue, suggested_service, latency_ms, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
   function runImmediateTransaction(fn) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -127,6 +162,13 @@ export function createDatabase(dbPath) {
   }
 
   return {
+    getMeta() {
+      return {
+        driver: 'sqlite',
+        target: dbPath,
+      };
+    },
+
     close() {
       db.close();
     },
@@ -139,6 +181,7 @@ export function createDatabase(dbPath) {
           DELETE FROM dedup_locks;
           DELETE FROM sent_emails;
           DELETE FROM audit_rejections;
+          DELETE FROM doctor_consultations;
         `);
       });
     },
@@ -276,6 +319,35 @@ export function createDatabase(dbPath) {
       return Number(res.lastInsertRowid);
     },
 
+    insertDoctorConsultation(entry) {
+      const now = new Date().toISOString();
+      const res = insertConsultationStmt.run(
+        entry.customer_number || 'VOICE-PT-1001',
+        entry.model_used || 'gemma3:1b',
+        entry.patient_message,
+        entry.doctor_reply,
+        entry.spoken_text,
+        entry.urgency || 'ROUTINE',
+        JSON.stringify(entry.red_flags || []),
+        entry.suggested_issue || null,
+        entry.suggested_service || null,
+        Number(entry.latency_ms || 0),
+        now,
+      );
+      return Number(res.lastInsertRowid);
+    },
+
+    getDoctorConsultations(limit = 50) {
+      const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+      return db
+        .prepare(
+          `SELECT id, customer_number, model_used, patient_message, doctor_reply, spoken_text,
+                  urgency, red_flags, suggested_issue, suggested_service, latency_ms, created_at
+           FROM doctor_consultations ORDER BY id DESC LIMIT ?`,
+        )
+        .all(safeLimit);
+    },
+
     getState() {
       const fcrRows = db
         .prepare('SELECT id, customer_number, issue, timestamp, service, day_ist, created_at FROM fcr_requests ORDER BY id ASC')
@@ -296,6 +368,9 @@ export function createDatabase(dbPath) {
       const rejectedCountRow = db
         .prepare('SELECT COUNT(*) AS cnt FROM audit_rejections')
         .get();
+      const consultCountRow = db
+        .prepare('SELECT COUNT(*) AS cnt FROM doctor_consultations')
+        .get();
 
       const emailsSent = nonFcrRows.filter((r) => r.email_status === 'SENT').length;
       const duplicatesSuppressed = nonFcrRows.filter((r) => r.email_status === 'DUPLICATE_SUPPRESSED').length;
@@ -310,6 +385,7 @@ export function createDatabase(dbPath) {
           duplicatesSuppressed,
           emailsFailed,
           rejectedCount: Number(rejectedCountRow?.cnt || 0),
+          doctorConsultationsCount: Number(consultCountRow?.cnt || 0),
         },
         fcrRequests: fcrRows,
         nonFcrRequests: nonFcrRows,

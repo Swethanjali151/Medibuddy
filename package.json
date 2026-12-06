@@ -2,26 +2,31 @@
   "name": "medibuddy-voice-ai-control-tower",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "MediBuddy Voice AI Post-Call Routing Engine, n8n Submission Suite & Control Tower Case Study Portal",
   "scripts": {
     "dev": "concurrently -n API,UI -c cyan,green \"node --no-warnings --watch server/index.js\" \"npm --prefix client run dev\"",
-    "build": "npm --prefix client run build",
+    "install:all": "npm install && npm --prefix client install --include=dev",
+    "build": "node --no-warnings server/scripts/buildClient.js",
+    "heroku-postbuild": "npm run build",
     "start": "node --no-warnings server/index.js",
-    "test": "node --no-warnings --test tests/unit.test.js tests/concurrency.test.js tests/export.test.js",
+    "db:init": "node --no-warnings server/scripts/initDatabase.js",
+    "test": "node --no-warnings --test tests/unit.test.js tests/concurrency.test.js tests/export.test.js tests/doctorBot.test.js tests/database.test.js",
     "test:e2e": "node --no-warnings tests/e2e.verify.js",
     "generate:submission": "node --no-warnings server/scripts/generateSubmission.js",
-    "verify:all": "npm run build && npm run generate:submission && npm test && npm run test:e2e"
+    "verify:all": "npm run build && npm run db:init && npm run generate:submission && npm test && npm run test:e2e"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
     "exceljs": "^4.4.0",
     "express": "^4.21.2",
+    "mysql2": "^3.26.1",
     "nodemailer": "^6.9.16"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   }
 }
