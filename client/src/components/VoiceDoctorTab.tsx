@@ -151,27 +151,30 @@ export function VoiceDoctorTab({
     Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
   const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
 
-  const refreshOllamaStatus = useCallback(async () => {
-    setStatusLoading(true);
+  const refreshOllamaStatus = useCallback(async (silent = false) => {
+    if (!silent) setStatusLoading(true);
     try {
       const s = await api.getDoctorBotStatus();
       setStatus(s);
-      if (s.models.length > 0) {
+      if (s.models && s.models.length > 0) {
         setSelectedModel((prev) =>
           s.models.some((m) => m.name === prev) ? prev : s.defaultModel || s.models[0].name,
         );
       }
     } catch {
-      setStatus({
-        ok: false,
-        connected: false,
-        baseUrl: 'http://127.0.0.1:11434',
-        defaultModel: 'gemma3:1b',
-        models: [],
-        error: 'Could not query backend /api/doctor-bot/status',
-      });
+      if (!silent) {
+        setStatus({
+          ok: false,
+          connected: false,
+          fallbackAvailable: false,
+          baseUrl: 'http://127.0.0.1:11434',
+          defaultModel: 'gemma3:1b',
+          models: [],
+          error: 'Could not query backend /api/doctor-bot/status',
+        });
+      }
     } finally {
-      setStatusLoading(false);
+      if (!silent) setStatusLoading(false);
     }
   }, []);
 
@@ -190,6 +193,15 @@ export function VoiceDoctorTab({
   useEffect(() => {
     void refreshOllamaStatus();
   }, [refreshOllamaStatus]);
+
+  // Periodically check if local Ollama comes online when running in fallback mode
+  useEffect(() => {
+    if (!status || status.connected) return;
+    const timer = setInterval(() => {
+      void refreshOllamaStatus(true);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [status, refreshOllamaStatus]);
 
   useEffect(() => {
     if (!ttsSupported) return;
@@ -429,8 +441,12 @@ export function VoiceDoctorTab({
           <div className="flex items-center gap-3">
             <div className="relative flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-teal-600 to-sky-600 text-white shadow-sm">
               <Stethoscope className="h-5 w-5" />
-              {status?.connected && (
-                <span className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white bg-emerald-500" />
+              {(status?.connected || status?.fallbackAvailable) && (
+                <span
+                  className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${
+                    status.connected ? 'bg-emerald-500' : 'bg-teal-500'
+                  }`}
+                />
               )}
             </div>
             <div>
@@ -455,7 +471,7 @@ export function VoiceDoctorTab({
                 )}
               </div>
               <p className="text-xs text-slate-500">
-                Local Ollama physician assistant &bull; Model:{' '}
+                {status?.providerLabel || 'Ollama / Cloud Physician Assistant'} &bull; Model:{' '}
                 <span className="font-mono font-semibold text-slate-700">{selectedModel}</span>
               </p>
             </div>
@@ -653,7 +669,7 @@ export function VoiceDoctorTab({
           <div className="flex items-center justify-between gap-2">
             <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
               <Cpu className="h-4 w-4 text-teal-600" />
-              Local Ollama Engine &amp; Voice
+              AI Doctor Engine &amp; Voice
             </h3>
             <button
               type="button"
@@ -671,18 +687,36 @@ export function VoiceDoctorTab({
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
                 status?.connected
                   ? 'bg-emerald-50 text-emerald-700'
-                  : 'bg-rose-50 text-rose-700'
+                  : status?.fallbackAvailable
+                    ? 'bg-teal-50 text-teal-800'
+                    : 'bg-rose-50 text-rose-700'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  status?.connected ? 'bg-emerald-500' : 'bg-rose-500'
+                  status?.connected
+                    ? 'bg-emerald-500'
+                    : status?.fallbackAvailable
+                      ? 'bg-teal-500'
+                      : 'bg-rose-500'
                 }`}
               />
               {status?.connected
-                ? `Ollama Connected (${status.models.length} chat models)`
-                : 'Ollama Offline'}
+                ? status.engine === 'cloud-llm'
+                  ? `${status.providerLabel || 'Cloud AI'} Connected`
+                  : `Ollama Connected (${status.models.length} chat models)`
+                : status?.fallbackAvailable
+                  ? 'MediBuddy Clinical Triage AI Active'
+                  : 'AI Engine Offline'}
             </span>
+            {!status?.connected && status?.fallbackAvailable && (
+              <p className="mt-2 rounded-lg bg-teal-50/70 p-2 text-[11px] leading-relaxed text-teal-900">
+                Built-in Clinical Triage AI is handling voice &amp; symptom consultations automatically because no local/remote Ollama instance is reachable right now. To switch to Ollama or Cloud LLM on a hosted server, configure{' '}
+                <code className="font-mono font-semibold">OLLAMA_BASE_URL</code> or{' '}
+                <code className="font-mono font-semibold">GROQ_API_KEY</code> /{' '}
+                <code className="font-mono font-semibold">GEMINI_API_KEY</code>.
+              </p>
+            )}
             {status?.error && (
               <p className="mt-2 rounded-lg bg-rose-50 p-2 text-[11px] text-rose-700">
                 {status.error}

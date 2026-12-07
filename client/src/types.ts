@@ -125,10 +125,14 @@ export interface OllamaModelInfo {
 export interface DoctorBotStatusResponse {
   ok: boolean;
   connected: boolean;
+  fallbackAvailable?: boolean;
+  engine?: 'ollama' | 'cloud-llm' | 'clinical-fallback';
+  providerLabel?: string;
   baseUrl: string;
   defaultModel: string;
   models: OllamaModelInfo[];
   excludedEmbeddingModels?: string[];
+  ollamaOfflineReason?: string;
   error?: string;
 }
 

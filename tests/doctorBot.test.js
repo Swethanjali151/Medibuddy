@@ -193,3 +193,52 @@ test('Full HTTP flow: Doctor Voice Bot advises patient, strips reasoning, and ro
     await srv.stop();
   }
 });
+
+test('Deployed server fallback: status stays ready and single-word/emergency chats succeed when Ollama is offline', async () => {
+  const config = createTestConfig();
+  const offlineFetch = async () => {
+    throw new Error('ECONNREFUSED');
+  };
+  const offlineOllama = createOllamaService(config, offlineFetch);
+  const srv = await startServer(config, { ollamaService: offlineOllama });
+
+  try {
+    const statusRes = await fetch(`${srv.baseUrl}/api/doctor-bot/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.connected, false);
+    assert.equal(statusJson.fallbackAvailable, true);
+    assert.equal(statusJson.engine, 'clinical-fallback');
+    assert.equal(statusJson.defaultModel, 'medibuddy-clinical-triage');
+
+    const feverRes = await fetch(`${srv.baseUrl}/api/doctor-bot/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'i hae fevr', customer_number: 'CLOUD-PT-1' }),
+    });
+    assert.equal(feverRes.status, 200);
+    const feverJson = await feverRes.json();
+    assert.equal(feverJson.ok, true);
+    assert.equal(feverJson.model, 'medibuddy-clinical-triage');
+    assert.equal(feverJson.urgency, 'ROUTINE');
+    assert.ok(feverJson.reply.toLowerCase().includes('fever'));
+    assert.ok(feverJson.spokenText.length > 30);
+
+    const emergencyRes = await fetch(`${srv.baseUrl}/api/doctor-bot/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'chest pain', customer_number: 'CLOUD-PT-2' }),
+    });
+    assert.equal(emergencyRes.status, 200);
+    const emergencyJson = await emergencyRes.json();
+    assert.equal(emergencyJson.urgency, 'EMERGENCY');
+    assert.equal(emergencyJson.suggestedRoute.issue, 'HUMAN_AGENT_REQUEST');
+
+    const historyRes = await fetch(`${srv.baseUrl}/api/doctor-bot/history`);
+    const historyJson = await historyRes.json();
+    assert.equal(historyJson.consultations.length, 2);
+  } finally {
+    await srv.stop();
+  }
+});

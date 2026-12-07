@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { ALLOWED_ISSUES, ALLOWED_SERVICES } from './config.js';
 
 const EMBEDDING_MODEL_HINTS = ['embed', 'nomic-embed', 'mxbai-embed', 'bge-', 'snowflake-arctic-embed'];
@@ -186,26 +187,57 @@ function sortChatModels(models) {
 export function createOllamaService(config, fetchImpl = fetch) {
   const baseUrl = config.ollamaBaseUrl || 'http://127.0.0.1:11434';
   const configuredModel = config.ollamaModel || 'gemma3:1b';
+  let activeBaseUrl = baseUrl;
+
+  function getCandidateUrls() {
+    if (fetchImpl !== fetch) return [activeBaseUrl];
+    if (baseUrl !== 'http://127.0.0.1:11434') {
+      return [...new Set([activeBaseUrl, baseUrl])];
+    }
+    const candidates = [activeBaseUrl, 'http://127.0.0.1:11434', 'http://localhost:11434'];
+    try {
+      if (fs.existsSync('/.dockerenv')) {
+        candidates.push('http://host.docker.internal:11434');
+      }
+    } catch {
+      // Ignore container check errors
+    }
+    return [...new Set(candidates)];
+  }
+
+  async function probeEndpoint(candidateUrl) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetchImpl(`${candidateUrl}/api/tags`, { signal: controller.signal });
+      if (!res.ok) {
+        return { ok: false, error: `Ollama responded with HTTP ${res.status}` };
+      }
+      const data = await res.json();
+      return { ok: true, data };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Connection failed',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async function getStatus() {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    try {
-      const res = await fetchImpl(`${baseUrl}/api/tags`, { signal: controller.signal });
+    const candidates = getCandidateUrls();
+    let lastError = 'Connection failed';
 
-      if (!res.ok) {
-        return {
-          ok: false,
-          connected: false,
-          baseUrl,
-          defaultModel: configuredModel,
-          models: [],
-          error: `Ollama responded with HTTP ${res.status}`,
-        };
+    for (const candidateUrl of candidates) {
+      const probe = await probeEndpoint(candidateUrl);
+      if (!probe.ok) {
+        lastError = probe.error;
+        continue;
       }
 
-      const data = await res.json();
-      const rawModels = Array.isArray(data?.models) ? data.models : [];
+      activeBaseUrl = candidateUrl;
+      const rawModels = Array.isArray(probe.data?.models) ? probe.data.models : [];
       const chatModels = sortChatModels(
         rawModels
           .filter((m) => m?.name && !isEmbeddingModel(m.name))
@@ -223,28 +255,23 @@ export function createOllamaService(config, fetchImpl = fetch) {
       return {
         ok: true,
         connected: true,
-        baseUrl,
+        baseUrl: activeBaseUrl,
         defaultModel: activeDefault,
         models: chatModels,
         excludedEmbeddingModels: rawModels
           .filter((m) => m?.name && isEmbeddingModel(m.name))
           .map((m) => m.name),
       };
-    } catch (err) {
-      return {
-        ok: false,
-        connected: false,
-        baseUrl,
-        defaultModel: configuredModel,
-        models: [],
-        error:
-          err instanceof Error
-            ? `Cannot reach Ollama at ${baseUrl} (${err.message}). Start Ollama with "ollama serve".`
-            : `Cannot reach Ollama at ${baseUrl}`,
-      };
-    } finally {
-      clearTimeout(timer);
     }
+
+    return {
+      ok: false,
+      connected: false,
+      baseUrl: activeBaseUrl,
+      defaultModel: configuredModel,
+      models: [],
+      error: `Cannot reach Ollama at ${activeBaseUrl} (${lastError}). Start Ollama with "ollama serve".`,
+    };
   }
 
   async function askDoctor({ message, history = [], model, serviceHint }) {
@@ -303,7 +330,7 @@ export function createOllamaService(config, fetchImpl = fetch) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 180000);
     try {
-      const res = await fetchImpl(`${baseUrl}/api/chat`, {
+      const res = await fetchImpl(`${activeBaseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -374,8 +401,8 @@ export function createOllamaService(config, fetchImpl = fetch) {
           error: isAbort
             ? `Ollama timed out loading "${chosenModel}" on CPU. Please click Ask Doctor again now that the model is warming up.`
             : err instanceof Error
-              ? `Unable to reach Ollama at ${baseUrl}: ${err.message}`
-              : `Unable to reach Ollama at ${baseUrl}`,
+              ? `Unable to reach Ollama at ${activeBaseUrl}: ${err.message}`
+              : `Unable to reach Ollama at ${activeBaseUrl}`,
         },
       };
     } finally {
@@ -388,7 +415,7 @@ export function createOllamaService(config, fetchImpl = fetch) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 120000);
     try {
-      await fetchImpl(`${baseUrl}/api/chat`, {
+      await fetchImpl(`${activeBaseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,

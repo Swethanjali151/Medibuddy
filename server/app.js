@@ -5,6 +5,7 @@ import { ALLOWED_ISSUES, ALLOWED_SERVICES } from './config.js';
 import { initializeDatabase } from './dbFactory.js';
 import { createEmailService } from './emailService.js';
 import { buildCsvString, buildSanitizedN8nWorkflowJson, buildWorkbookBuffer } from './exportService.js';
+import { askCloudOrFallbackDoctor, getCloudAiStatus } from './clinicalFallback.js';
 import { createOllamaService } from './ollamaService.js';
 import { processWebhookRequest } from './routerEngine.js';
 import { EXPECTED_SAMPLE_SUMMARY, SAMPLE_CALL_OUTCOMES } from './sampleData.js';
@@ -97,10 +98,57 @@ export function createApp({ config, db, emailService, ollamaService, getBaseUrl 
     });
   });
 
-  // Ollama AI Doctor Voice Bot routes
+  // Ollama AI Doctor Voice Bot routes (with Cloud LLM & Built-in Clinical Triage fallback)
   app.get('/api/doctor-bot/status', async (_req, res) => {
     const status = await activeOllama.getStatus();
-    res.status(status.connected ? 200 : 503).json(status);
+    if (status.connected) {
+      return res.status(200).json({
+        ...status,
+        engine: 'ollama',
+        providerLabel: 'Ollama LLM Engine',
+        fallbackAvailable: true,
+      });
+    }
+
+    const cloud = getCloudAiStatus(config);
+    if (cloud.configured) {
+      return res.status(200).json({
+        ok: true,
+        connected: true,
+        engine: 'cloud-llm',
+        providerLabel: cloud.label,
+        baseUrl: status.baseUrl,
+        defaultModel: cloud.model,
+        models: [
+          {
+            name: cloud.model,
+            sizeMb: null,
+            family: cloud.provider,
+            parameterSize: 'Cloud API',
+          },
+        ],
+        fallbackAvailable: true,
+      });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      connected: false,
+      fallbackAvailable: true,
+      engine: 'clinical-fallback',
+      providerLabel: cloud.label,
+      baseUrl: status.baseUrl,
+      defaultModel: cloud.model,
+      models: [
+        {
+          name: cloud.model,
+          sizeMb: null,
+          family: 'clinical-triage',
+          parameterSize: 'Built-in',
+        },
+      ],
+      ollamaOfflineReason: status.error,
+    });
   });
 
   app.get('/api/doctor-bot/history', async (req, res) => {
@@ -110,7 +158,15 @@ export function createApp({ config, db, emailService, ollamaService, getBaseUrl 
 
   app.post('/api/doctor-bot/chat', async (req, res) => {
     const body = req.body || {};
-    const result = await activeOllama.askDoctor(body);
+    let result = await activeOllama.askDoctor(body);
+    if (result.statusCode === 502 || result.statusCode === 503) {
+      result = await askCloudOrFallbackDoctor({
+        message: body.message,
+        history: body.history,
+        serviceHint: body.serviceHint,
+        config,
+      });
+    }
     if (result.statusCode === 200 && result.body?.ok && db.insertDoctorConsultation) {
       await db.insertDoctorConsultation({
         customer_number: typeof body.customer_number === 'string' && body.customer_number.trim() ? body.customer_number.trim() : 'VOICE-PT-1001',

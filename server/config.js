@@ -170,5 +170,12 @@ export function getRuntimeConfig(env = process.env) {
     },
     ollamaBaseUrl: (env.OLLAMA_BASE_URL?.trim() || 'http://127.0.0.1:11434').replace(/\/+$/, ''),
     ollamaModel: env.OLLAMA_MODEL?.trim() || 'gemma3:1b',
+    aiProvider: {
+      groqApiKey: env.GROQ_API_KEY?.trim() || '',
+      geminiApiKey: env.GEMINI_API_KEY?.trim() || '',
+      openaiApiKey: env.OPENAI_API_KEY?.trim() || env.AI_API_KEY?.trim() || '',
+      openaiBaseUrl: (env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+      cloudModel: env.CLOUD_AI_MODEL?.trim() || '',
+    },
   };
 }
